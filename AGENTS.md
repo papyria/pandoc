@@ -183,10 +183,14 @@ When pandoc `X.Z` is released:
 4. Rebase the remaining `fix-*` branches on `upstream/main`, then cherry-pick (`-x`)
    each one onto `X.Z-papyria`. Also cherry-pick upstream commits merged after `X.Z`
    that we carry.
-5. `rm -rf dist-newstyle`, then build and run the tests ([Build and test](#build-and-test)).
-   Push.
-6. Move our build's pin to the new head.
-7. Delete the previous `X.Y-papyria` only after nothing pins one of its commits.
+5. Choose the branch's `--index-state`: a time a day or two after the release
+   tag, when the versions the release needs are on Hackage. Write it in
+   [Carried patches](#carried-patches).
+6. `rm -rf dist-newstyle`, then build and run the tests with that `--index-state`
+   ([Build and test](#build-and-test)). Push.
+7. Move our build's pin to the new head, and its `--index-state` to the new
+   timestamp.
+8. Delete the previous `X.Y-papyria` only after nothing pins one of its commits.
 
 ```mermaid
 gitGraph
@@ -245,6 +249,26 @@ cabal test --disable-optimization --enable-tests \
   `dist-newstyle`), so give the flag to every `cabal` command (`test`, `build`,
   `run`, `list-bin`), or cabal starts a full optimized build. To try the patched
   binary: `cabal run --disable-optimization pandoc-cli -- <args>`.
+- **Always pass `--index-state` when building or testing an integration branch.**
+  Pandoc has no `cabal.project.freeze`: its `.cabal` files give version ranges,
+  and cabal takes the newest packages on Hackage that fit, as of the last
+  `cabal update`. The same commit therefore builds with other dependencies next
+  month, and a release tag's own tests start to fail (16 did on 3.13, five weeks
+  after 3.14 came out). `--index-state=<timestamp>` makes cabal see Hackage as
+  it was at that time, so every build of the branch resolves the same versions.
+  Each integration branch has one timestamp, written in
+  [Carried patches](#carried-patches):
+
+  ```bash
+  cabal test --disable-optimization --enable-tests \
+    --index-state=2026-11-13T00:00:00Z \
+    pandoc:test-pandoc pandoc-lua-engine:test-pandoc-lua-engine
+  ```
+
+  Our build of the pinned `X.Y-papyria` commit must pass the same flag. Don't
+  write the timestamp into `cabal.project` on the integration branch: that is a
+  commit upstream will never take. A `fix-*` branch is built without the flag,
+  because `upstream/main` often needs packages released the same day.
 - Use ghcup's GHC: put `$HOME/.ghcup/bin` first on `PATH`.
 - To check that a new test fails without the fix, stash the source change
   (`git stash push -- src/`), run just that test with `-p` (below), then
@@ -261,7 +285,8 @@ cabal test --disable-optimization --enable-tests \
 
 ## Carried patches
 
-Current integration branch: **`3.14-papyria`** (based on pandoc 3.14).
+Current integration branch: **`3.14-papyria`** (based on pandoc 3.14), built with
+`--index-state=2026-11-13T00:00:00Z` ([Build and test](#build-and-test)).
 
 | Branch | Upstream issue / PR | Commit | Status | Why Papyria needs it |
 |---|---|---|---|---|
