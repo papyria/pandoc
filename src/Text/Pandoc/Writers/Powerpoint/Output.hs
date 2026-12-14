@@ -586,20 +586,15 @@ makeSpeakerNotesMap :: Presentation -> M.Map Int Int
 makeSpeakerNotesMap (Presentation _ slides) =
   M.fromList $
     mapMaybe f (slides `zip` [1..]) `zip` [1..]
-  where f (Slide _ _ notes _, n) = if notes == mempty
+  where f (Slide _ _ notes _ _, n) = if notes == mempty
                                    then Nothing
                                    else Just n
 
 presentationToArchive :: PandocMonad m
                       => WriterOptions -> Meta -> Presentation -> m Archive
 presentationToArchive opts meta pres = do
-  -- ensure that the default reference doc isn't built from
-  -- pptx/ files in the user data directory:
-  oldUserDataDir <- P.getUserDataDir
-  P.setUserDataDir Nothing
   distArchive <- toArchive . BL.fromStrict <$>
                         readDefaultDataFile "reference.pptx"
-  P.setUserDataDir oldUserDataDir
   refArchive <- case writerReferenceDoc opts of
                    Just f  -> do
                      arch <- toArchiveOrFail . BL.fromStrict . fst
@@ -1995,7 +1990,16 @@ metadataToElement layout titleElems subtitleElems authorsElems dateElems
 metadataToElement _ _ _ _ _ = return (Nothing, mknode "p:sp" [] ())
 
 slideToElement :: PandocMonad m => Slide -> P m Element
-slideToElement (Slide _ l@(ContentSlide hdrElems shapes) _ backgroundImage) = do
+slideToElement slide = do
+  el <- slideToElement' slide
+  -- A slide whose header has the "hidden" class is hidden from the
+  -- slide show.
+  return $ if slideHidden slide
+              then el{ elAttribs = Attr (unqual "show") "0" : elAttribs el }
+              else el
+
+slideToElement' :: PandocMonad m => Slide -> P m Element
+slideToElement' (Slide _ l@(ContentSlide hdrElems shapes) _ backgroundImage _) = do
   layout <- getLayout l
   backgroundImageElement <- traverse backgroundImageToElement backgroundImage
   (shapeIds, spTree)
@@ -2012,7 +2016,7 @@ slideToElement (Slide _ l@(ContentSlide hdrElems shapes) _ backgroundImage) = do
       ("xmlns:r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"),
       ("xmlns:p", "http://schemas.openxmlformats.org/presentationml/2006/main")
     ] (mknode "p:cSld" [] (toList backgroundImageElement <> [spTree]) : animations)
-slideToElement (Slide _ l@(TwoColumnSlide hdrElems shapesL shapesR) _ backgroundImage) = do
+slideToElement' (Slide _ l@(TwoColumnSlide hdrElems shapesL shapesR) _ backgroundImage _) = do
   layout <- getLayout l
   backgroundImageElement <- traverse backgroundImageToElement backgroundImage
   (shapeIds, spTree) <- local (\env -> if null hdrElems
@@ -2029,7 +2033,7 @@ slideToElement (Slide _ l@(TwoColumnSlide hdrElems shapesL shapesR) _ background
       ("xmlns:r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"),
       ("xmlns:p", "http://schemas.openxmlformats.org/presentationml/2006/main")
     ] (mknode "p:cSld" [] (toList backgroundImageElement <> [spTree]) : animations)
-slideToElement (Slide _ l@(ComparisonSlide hdrElems shapesL shapesR) _ backgroundImage) = do
+slideToElement' (Slide _ l@(ComparisonSlide hdrElems shapesL shapesR) _ backgroundImage _) = do
   layout <- getLayout l
   backgroundImageElement <- traverse backgroundImageToElement backgroundImage
   (shapeIds, spTree) <- local (\env -> if null hdrElems
@@ -2049,7 +2053,7 @@ slideToElement (Slide _ l@(ComparisonSlide hdrElems shapesL shapesR) _ backgroun
       ("xmlns:r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"),
       ("xmlns:p", "http://schemas.openxmlformats.org/presentationml/2006/main")
     ] (mknode "p:cSld" [] (toList backgroundImageElement <> [spTree]) : animations)
-slideToElement (Slide _ l@(TitleSlide hdrElems) _ backgroundImage) = do
+slideToElement' (Slide _ l@(TitleSlide hdrElems) _ backgroundImage _) = do
   layout <- getLayout l
   backgroundImageElement <- traverse backgroundImageToElement backgroundImage
   (_, spTree) <- titleToElement layout hdrElems
@@ -2058,11 +2062,12 @@ slideToElement (Slide _ l@(TitleSlide hdrElems) _ backgroundImage) = do
       ("xmlns:r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"),
       ("xmlns:p", "http://schemas.openxmlformats.org/presentationml/2006/main")
     ] [mknode "p:cSld" [] (toList backgroundImageElement <> [spTree])]
-slideToElement (Slide
+slideToElement' (Slide
                 _
                 l@(MetadataSlide titleElems subtitleElems authorElems dateElems)
                 _
-                backgroundImage) = do
+                backgroundImage
+                _) = do
   layout <- getLayout l
   backgroundImageElement <- traverse backgroundImageToElement backgroundImage
   (_, spTree) <- metadataToElement layout titleElems subtitleElems authorElems dateElems
@@ -2071,11 +2076,12 @@ slideToElement (Slide
       ("xmlns:r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"),
       ("xmlns:p", "http://schemas.openxmlformats.org/presentationml/2006/main")
     ] [mknode "p:cSld" [] (toList backgroundImageElement <> [spTree])]
-slideToElement (Slide
+slideToElement' (Slide
                 _
                 l@(ContentWithCaptionSlide hdrElems captionShapes contentShapes)
                 _
-                backgroundImage) = do
+                backgroundImage
+                _) = do
   layout <- getLayout l
   backgroundImageElement <- traverse backgroundImageToElement backgroundImage
   (shapeIds, spTree) <- contentWithCaptionToElement layout hdrElems captionShapes contentShapes
@@ -2090,7 +2096,7 @@ slideToElement (Slide
       ("xmlns:r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"),
       ("xmlns:p", "http://schemas.openxmlformats.org/presentationml/2006/main")
     ] (mknode "p:cSld" [] (toList backgroundImageElement <> [spTree]) : animations)
-slideToElement (Slide _ BlankSlide _ backgroundImage) = do
+slideToElement' (Slide _ BlankSlide _ backgroundImage _) = do
   layout <- getLayout BlankSlide
   backgroundImageElement <- traverse backgroundImageToElement backgroundImage
   spTree <- blankToElement layout
@@ -2278,8 +2284,8 @@ speakerNotesSlideNumber pgNum fieldId =
   ]
 
 slideToSpeakerNotesElement :: PandocMonad m => Slide -> P m (Maybe Element)
-slideToSpeakerNotesElement (Slide _ _ (SpeakerNotes []) _) = return Nothing
-slideToSpeakerNotesElement slide@(Slide _ _ (SpeakerNotes paras) _) = do
+slideToSpeakerNotesElement (Slide _ _ (SpeakerNotes []) _ _) = return Nothing
+slideToSpeakerNotesElement slide@(Slide _ _ (SpeakerNotes paras) _ _) = do
   master <- getNotesMaster
   fieldId  <- getSlideNumberFieldId master
   num <- slideNum slide
@@ -2527,7 +2533,7 @@ slideToSpeakerNotesEntry slide = do
       _ -> return Nothing
 
 slideToSpeakerNotesRelElement :: PandocMonad m => Slide -> P m (Maybe Element)
-slideToSpeakerNotesRelElement (Slide _ _ (SpeakerNotes []) _) = return Nothing
+slideToSpeakerNotesRelElement (Slide _ _ (SpeakerNotes []) _ _) = return Nothing
 slideToSpeakerNotesRelElement slide@Slide{} = do
   idNum <- slideNum slide
   return $ Just $
@@ -2614,13 +2620,13 @@ slideToSlideRelElement slide = do
   target <- flip fmap getSlideLayouts $
     T.pack . ("../slideLayouts/" <>) . takeFileName .
     slPath . case slide of
-        (Slide _ MetadataSlide{} _ _)           -> metadata
-        (Slide _ TitleSlide{} _ _)              -> title
-        (Slide _ ContentSlide{} _ _)            -> content
-        (Slide _ TwoColumnSlide{} _ _)          -> twoColumn
-        (Slide _ ComparisonSlide{} _ _)         -> comparison
-        (Slide _ ContentWithCaptionSlide{} _ _) -> contentWithCaption
-        (Slide _ BlankSlide _ _)                -> blank
+        (Slide _ MetadataSlide{} _ _ _)           -> metadata
+        (Slide _ TitleSlide{} _ _ _)              -> title
+        (Slide _ ContentSlide{} _ _ _)            -> content
+        (Slide _ TwoColumnSlide{} _ _ _)          -> twoColumn
+        (Slide _ ComparisonSlide{} _ _ _)         -> comparison
+        (Slide _ ContentWithCaptionSlide{} _ _ _) -> contentWithCaption
+        (Slide _ BlankSlide _ _ _)                -> blank
 
   speakerNotesRels <- maybeToList <$> speakerNotesSlideRelElement slide
 

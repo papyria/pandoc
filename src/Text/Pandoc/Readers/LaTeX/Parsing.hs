@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -fexpose-all-unfoldings #-}
 {-# LANGUAGE FlexibleInstances     #-}
 {-# LANGUAGE FlexibleContexts      #-}
 {-# LANGUAGE LambdaCase            #-}
@@ -26,6 +27,8 @@ module Text.Pandoc.Readers.LaTeX.Parsing
   , defaultLaTeXState
   , LP
   , LaTeXEnv(..)
+  , EnvT
+  , runEnvT
   , emptyLaTeXEnv
   , askEnv
   , TokStream(..)
@@ -69,9 +72,11 @@ module Text.Pandoc.Readers.LaTeX.Parsing
   , primEscape
   , bgroup
   , egroup
+  , popGroupMacros
   , grouped
   , braced
   , braced'
+  , bracedNoSp
   , bracedUrl
   , bracedOrToken
   , bracketed
@@ -79,6 +84,7 @@ module Text.Pandoc.Readers.LaTeX.Parsing
   , verbTok
   , parenWrapped
   , dimenarg
+  , ruleSpecs
   , ignore
   , withRaw
   , keyvals
@@ -100,9 +106,9 @@ module Text.Pandoc.Readers.LaTeX.Parsing
 
 import Control.Applicative (many, (<|>))
 import Control.Monad
-import Control.Monad.Except (throwError)
-import Control.Monad.Reader (ReaderT, ask, runReaderT)
-import Control.Monad.Trans (lift)
+import Control.Monad.Except (MonadError (..))
+import Control.Monad.Trans (MonadTrans (..))
+import GHC.Exts (oneShot)
 import Data.Char (chr, isAlphaNum, isDigit, isLetter, ord)
 import Data.Default
 import Data.List (dropWhileEnd, intercalate, isSuffixOf, unfoldr)
@@ -117,7 +123,7 @@ import qualified Data.Text as T
 import Text.Pandoc.Builder
 import Text.Pandoc.Class.PandocMonad (PandocMonad, report)
 import Text.Pandoc.Error
-         (PandocError (PandocMacroLoop))
+         (PandocError (..))
 import Text.Pandoc.Logging
 import Text.Pandoc.Options
 import Text.Pandoc.Parsing hiding (blankline, many, mathDisplay, mathInline,
@@ -170,7 +176,10 @@ data LaTeXState = LaTeXState{ sOptions       :: ReaderOptions
                             , sLastFigureNum :: DottedNum
                             , sLastTableNum  :: DottedNum
                             , sLastNoteNum   :: Int
-                            , sFootnoteTexts :: M.Map Int Blocks
+                            , sFootnoteTexts :: M.Map Text Blocks
+                              -- ^ keys are footnote numbers for
+                              -- \footnotetext and "pandoc:" ids for
+                              -- \pandocfootnotetext
                             , sTheoremMap    :: M.Map Text TheoremSpec
                             , sLastTheoremStyle :: TheoremStyle
                             , sLastLabel     :: Maybe Text
@@ -288,10 +297,34 @@ instance Monoid TokStream where
   mappend = (<>)
 
 instance Monad m => Stream TokStream m Tok where
-  uncons (TokStream _ []) = return Nothing
-  uncons (TokStream _ (t:ts)) = return $ Just (t, TokStream False ts)
+  uncons s = return (unconsTokStream s)
 
-type LP m = ParsecT TokStream LaTeXState (ReaderT (LaTeXEnv m) m)
+unconsTokStream :: TokStream -> Maybe (Tok, TokStream)
+unconsTokStream (TokStream _ []) = Nothing
+unconsTokStream (TokStream _ (t:ts)) = Just (t, TokStream False ts)
+
+type LP m = ParsecT TokStream LaTeXState (EnvT (LaTeXEnv m) m)
+
+-- | A reader monad whose binds are marked 'oneShot', so that GHC does
+-- not share work across the environment argument.
+newtype EnvT r m a = EnvT { runEnvT :: r -> m a }
+
+instance Functor m => Functor (EnvT r m) where
+  fmap f (EnvT g) = EnvT $ oneShot $ \r -> fmap f (g r)
+
+instance Applicative m => Applicative (EnvT r m) where
+  pure x = EnvT $ oneShot $ \_ -> pure x
+  EnvT f <*> EnvT g = EnvT $ oneShot $ \r -> f r <*> g r
+
+instance Monad m => Monad (EnvT r m) where
+  EnvT g >>= k = EnvT $ oneShot $ \r -> g r >>= \x -> runEnvT (k x) r
+
+instance MonadTrans (EnvT r) where
+  lift m = EnvT $ oneShot $ \_ -> m
+
+instance MonadError PandocError m => MonadError PandocError (EnvT r m) where
+  throwError = lift . throwError
+  catchError (EnvT g) h = EnvT $ \r -> catchError (g r) (\e -> runEnvT (h e) r)
 
 -- | Environment holding the command dispatch tables.  Because these
 -- tables have types that mention the parser monad, they cannot be
@@ -310,7 +343,7 @@ emptyLaTeXEnv = LaTeXEnv mempty mempty mempty
 
 -- | Retrieve the command dispatch tables.
 askEnv :: Monad m => LP m (LaTeXEnv m)
-askEnv = lift ask
+askEnv = lift (EnvT return)
 
 withVerbatimMode :: PandocMonad m => LP m a -> LP m a
 withVerbatimMode parser = do
@@ -335,13 +368,13 @@ rawLaTeXParser lenv toks parser valParser = do
                       _ -> return ()
   let preparser = setStartPos >> parser
   let rawparser = (,) <$> withRaw valParser <*> getState
-  res' <- lift $ flip runReaderT lenv $
+  res' <- lift $ flip runEnvT lenv $
                  runParserT (withRaw (preparser >> getPosition))
                             lstate "chunk" $ TokStream False toks
   case res' of
        Left _    -> mzero
        Right (endpos, toks') -> do
-         res <- lift $ flip runReaderT lenv $
+         res <- lift $ flip runEnvT lenv $
                        runParserT rawparser lstate' "chunk"
                      $ TokStream False toks'
          case res of
@@ -350,7 +383,7 @@ rawLaTeXParser lenv toks parser valParser = do
                 updateState (updateMacros ((NonEmpty.head (sMacros st)) <>))
                 let rawChar = do
                       pos <- getPosition
-                      if pos >= endpos
+                      if sourceName pos == sourceName endpos && pos >= endpos
                          then mzero
                          else anyChar
                 result <- (guardEnabled Ext_latex_macros
@@ -373,7 +406,7 @@ applyMacros s = (guardDisabled Ext_latex_macros >> return s) <|>
       pstate <- getState
       let lstate = def{ sOptions = extractReaderOptions pstate
                       , sMacros  = extractMacros pstate :| [] }
-      res <- flip runReaderT emptyLaTeXEnv $
+      res <- flip runEnvT emptyLaTeXEnv $
                  runParserT retokenize lstate "math" $
                  TokStream False (tokenize (initialPos "math") s)
       case res of
@@ -461,11 +494,10 @@ tokenize = totoks (TokenizerState False False)
                                Just ('\n', _) ->
                                  Tok pos (CtrlSeq " ") ("\\" <> w1)
                                  : totoks atIsLetter
-                                    (incSourceColumn pos (T.length ws)) r1
+                                    (incSourceColumn pos (1 + T.length w1)) r1
                                _ ->
                                  Tok pos (CtrlSeq " ") ws
-                                 : totoks atIsLetter
-                                    (incSourceColumn pos (T.length ws)) r3
+                                 : totoks atIsLetter (advancePos pos ws) r3
                   | otherwise  ->
                       Tok pos (CtrlSeq (T.singleton d)) (T.pack [c,d])
                       : totoks atIsLetter (incSourceColumn pos 2) rest'
@@ -517,6 +549,12 @@ tokenize = totoks (TokenizerState False False)
          | otherwise ->
            Tok pos Symbol (T.singleton c) :
              totoks atIsLetter (incSourceColumn pos 1) rest
+
+  -- Keep tabs at one column, as in the rest of the tokenizer.
+  advancePos = T.foldl' $ \pos c ->
+    if c == '\n'
+       then setSourceColumn (incSourceLine pos 1) 1
+       else incSourceColumn pos 1
 
 isSpaceOrTab :: Char -> Bool
 isSpaceOrTab ' '  = True
@@ -633,12 +671,17 @@ doMacros = do
 doMacros' :: PandocMonad m => Int -> [Tok] -> LP m [Tok]
 doMacros' n inp =
   case inp of
+     -- as in TeX, \expandafter\def\csname name\endcsname expands
+     -- \csname once, to \name, and does not expand \name itself:
+     Tok _ (CtrlSeq "expandafter") _ : t
+       : ts@(Tok _ (CtrlSeq "csname") _ : ts')
+        -> combineTok t <$> (trySpecialMacro "csname" ts' <|> doMacros' n ts)
      Tok spos (CtrlSeq "begin") _ : Tok _ Symbol "{" :
       Tok _ Word name : Tok _ Symbol "}" : ts
         -> handleMacros n spos name ts <|> return inp
      Tok spos (CtrlSeq "end") _ : Tok _ Symbol "{" :
       Tok _ Word name : Tok _ Symbol "}" : ts
-        -> handleMacros n spos ("end" <> name) ts <|> return inp
+        -> endOfMacroEnvironment spos name ts <|> return inp
      Tok _ (CtrlSeq "expandafter") _ : t : ts
         -> combineTok t <$> doMacros' n ts
      Tok spos (CtrlSeq name) _ : ts
@@ -657,7 +700,58 @@ doMacros' n inp =
                     toktype == toktype' &&
                     txt == txt')
 
-    matchPattern toks = try $ mapM_ matchTok toks
+    matchPattern toks = try $ mapM_ matchPatternTok toks
+
+    -- as in TeX, a space in a \def's parameter text matches a run of
+    -- spaces including at most one line end, a control sequence
+    -- matches regardless of the spaces that follow it, \par also
+    -- matches a blank line, and letters may match part of a word:
+    matchPatternTok (Tok _ Spaces _) =
+      (skipMany1 whitespace *> optional (endline *> skipMany whitespace))
+        <|> (endline *> skipMany whitespace)
+    matchPatternTok (Tok _ (CtrlSeq "par") _) =
+      void (satisfyTok isParTok) <|> void parArg
+     where
+      isParTok (Tok _ (CtrlSeq "par") _) = True
+      isParTok _                         = False
+    matchPatternTok (Tok _ toktype@(CtrlSeq _) _) =
+      void $ satisfyTok (\(Tok _ toktype' _) -> toktype == toktype')
+    matchPatternTok (Tok _ Word w) = matchWord w
+    matchPatternTok t = void $ matchTok t
+
+    matchWord w = do
+      Tok pos _ t <- satisfyTok $ \case
+        Tok _ Word t -> not (T.null t) &&
+                        (w `T.isPrefixOf` t || t `T.isPrefixOf` w)
+        _ -> False
+      if T.length t > T.length w
+         then pushBack $ Tok (incSourceColumn pos (T.length w)) Word
+                             (T.drop (T.length w) t)
+         else unless (t == w) $ matchWord (T.drop (T.length t) w)
+
+    pushBack t = do
+      TokStream macrosExpanded toks <- getInput
+      setInput $ TokStream macrosExpanded (t : toks)
+
+    -- a token of an argument delimited by the parameter text toks; as
+    -- in TeX, where each letter is a token, a word is taken a letter
+    -- at a time when the delimiter starts with a letter, so that the
+    -- delimiter can be found inside it:
+    argTok (Tok _ Word _ : _) = do
+      tk <- anyTok
+      case tk of
+        Tok pos Word t
+          | (c, cs) <- T.splitAt 1 t, not (T.null cs) -> do
+              pushBack $ Tok (incSourceColumn pos 1) Word cs
+              return $ Tok pos Word c
+        _ -> return tk
+    argTok _ = anyTok
+
+    -- joins the letters of a word taken a letter at a time:
+    joinWords (Tok pos Word a : Tok _ Word b : ts) =
+      joinWords (Tok pos Word (a <> b) : ts)
+    joinWords (t : ts) = t : joinWords ts
+    joinWords [] = []
 
     -- the first parameter is the number of the next argument
     -- to be bound (needed for the argspecs that don't carry an
@@ -668,11 +762,17 @@ doMacros' n inp =
        getargs num argmap rest
     getargs _ argmap (ArgNum i : Pattern toks : rest) =
       try $ do
-        x <- mconcat <$> manyTill (braced <|> ((:[]) <$> anyTok))
+        x <- manyTill ((Left <$> withRaw (try bracedNoSp))
+                         <|> (Right <$> argTok toks))
                   (matchPattern toks)
-        getargs (i + 1) (M.insert i x argmap) rest
+        -- as in TeX, the braces around a whole argument are removed,
+        -- but not those of a group in it:
+        let x' = case x of
+                   [Left (inner, _)] -> inner
+                   _ -> joinWords $ concatMap (either snd (:[])) x
+        getargs (i + 1) (M.insert i x' argmap) rest
     getargs _ argmap (ArgNum i : rest) = do
-      x <- try $ spaces >> bracedOrToken
+      x <- try $ sp >> (bracedOrToken <|> parArg)
       getargs (i + 1) (M.insert i x argmap) rest
     getargs num argmap (BoolArg skipSp t@(Tok pos _ _) : rest) = do
       -- the ! modifier (skipSp False) disables space-skipping:
@@ -694,7 +794,7 @@ doMacros' n inp =
     -- \end{name} pattern; spaces at the ends are trimmed unless
     -- the ! modifier was used:
     getargs _ argmap (BodyArg doTrim i : Pattern toks : rest) = try $ do
-      x <- mconcat <$> manyTill ((snd <$> withRaw (try braced))
+      x <- mconcat <$> manyTill ((snd <$> withRaw (try bracedNoSp))
                                   <|> ((:[]) <$> anyTok))
                 (matchPattern toks)
       let x' = if doTrim then trimSpaceToks x else x
@@ -705,7 +805,7 @@ doMacros' n inp =
     -- to the \end{name} pattern; blank lines at the ends are
     -- trimmed unless the ! modifier was used:
     getargs _ argmap (VerbBodyArg doTrim i : Pattern toks : rest) = try $ do
-      x <- mconcat <$> manyTill ((snd <$> withRaw (try braced))
+      x <- mconcat <$> manyTill ((snd <$> withRaw (try bracedNoSp))
                                   <|> ((:[]) <$> anyTok))
                 (matchPattern toks)
       getargs (i + 1) (M.insert i (verbatimBodyToks doTrim x) argmap) rest
@@ -748,6 +848,20 @@ doMacros' n inp =
       , isLetter (T.last txt) =
         Tok spos (CtrlSeq x) (txt <> " ") : acc
     addTok _ _ spos t acc = setpos spos t : acc
+
+    -- \begin{name} expands the macro \name, if there is one, and
+    -- \end{name} then expands \endname.  As in LaTeX, where
+    -- \end{name} calls \endname only if it is defined, the \end{name}
+    -- of such an environment is dropped when there is no macro \endname
+    -- (e.g. after \def\proof{...}).  If there is no macro \name, the
+    -- environment is not a macro, and its \end{name} is kept even when
+    -- \endname is defined (e.g. after \renewcommand\endproof{...}):
+    endOfMacroEnvironment spos name ts = do
+      (macros :| _ ) <- sMacros <$> getState
+      guard $ M.member name macros
+      if M.member ("end" <> name) macros
+         then handleMacros n spos ("end" <> name) ts
+         else doMacros' n ts
 
     handleMacros n' spos name ts = do
       when (n' > 20)  -- detect macro expansion loops
@@ -828,6 +942,8 @@ trySpecialMacro "xspace" ts = do
     Tok pos Word t : _
       | startsWithAlphaNum t -> return $ Tok pos Spaces " " : ts'
     _ -> return ts'
+-- \csname name\endcsname: turn the name into a control sequence:
+trySpecialMacro "csname" ts = handleIf csnameParser ts
 trySpecialMacro "iftrue" ts = doIf True ts
 trySpecialMacro "iffalse" ts = doIf False ts
 trySpecialMacro "ifmmode" ts = do
@@ -928,6 +1044,28 @@ useNameParser = do
   name <- untokenize <$> withVerbatimMode (spaces *> braced)
   TokStream _ rest <- getInput
   return $ Tok pos (CtrlSeq name) ("\\" <> name <> " ") : rest
+
+-- | Parser for the tokens after @\\csname@, up to @\\endcsname@.
+-- The tokens are not expanded, so the name must be made of
+-- characters only (as in @\\csname val-1\\endcsname@).  The
+-- resulting token keeps the original text, so raw LaTeX output is
+-- unchanged.
+csnameParser :: PandocMonad m => LP m [Tok]
+csnameParser = withVerbatimMode $ do
+  pos <- getPosition
+  (nameToks, Tok _ _ end) <-
+    manyUntil (satisfyTok isNameTok) (controlSeq "endcsname")
+  let name = untokenize nameToks
+  guard $ not (T.null name)
+  TokStream _ rest <- getInput
+  return $ Tok pos (CtrlSeq name) ("\\csname " <> name <> end) : rest
+ where
+  isNameTok (Tok _ toktype t) =
+    case toktype of
+      Word   -> True
+      Spaces -> True
+      Symbol -> t /= "{" && t /= "}"
+      _      -> False
 
 -- | Parser for the arguments of @\\ExpandArgs{spec}\\cmd{arg1}...@:
 -- transform each argument as described by the corresponding letter
@@ -1411,10 +1549,13 @@ bgroup = try $ do
 egroup :: PandocMonad m => LP m Tok
 egroup = do
   t <- symbol '}' <|> controlSeq "egroup" <|> controlSeq "endgroup"
-  -- remove the group's macro table from the stack
-  updateState $ \s -> s{ sMacros = fromMaybe (sMacros s) $
-      NonEmpty.nonEmpty (NonEmpty.tail (sMacros s)) }
+  popGroupMacros
   return t
+
+-- | Remove the innermost group's macro table from the stack.
+popGroupMacros :: PandocMonad m => LP m ()
+popGroupMacros = updateState $ \s -> s{ sMacros = fromMaybe (sMacros s) $
+  NonEmpty.nonEmpty (NonEmpty.tail (sMacros s)) }
 
 grouped :: (PandocMonad m,  Monoid a) => LP m a -> LP m a
 grouped parser = try $ do
@@ -1423,8 +1564,20 @@ grouped parser = try $ do
   -- {{a,b}} should be parsed the same as {a,b}
   try (grouped parser <* egroup) <|> (mconcat <$> manyTill parser egroup)
 
+-- | A braced argument (without the braces).  As in TeX, the argument
+-- may be preceded by spaces, comments, and a single newline (but not
+-- a blank line).
 braced' :: PandocMonad m => LP m Tok -> LP m [Tok]
-braced' getTok = symbol '{' *> go (1 :: Int)
+braced' getTok = try (sp *> symbol '{') *> bracedContents getTok
+
+-- | Like 'braced', but doesn't skip whitespace before the opening
+-- brace.  Use this when scanning token sequences in which whitespace
+-- is significant.
+bracedNoSp :: PandocMonad m => LP m [Tok]
+bracedNoSp = symbol '{' *> bracedContents anyTok
+
+bracedContents :: PandocMonad m => LP m Tok -> LP m [Tok]
+bracedContents getTok = go (1 :: Int)
  where
   go n = do
     t <- getTok
@@ -1455,15 +1608,33 @@ retokenizeComment = (do
 bracedOrToken :: PandocMonad m => LP m [Tok]
 bracedOrToken = braced <|> ((:[]) <$> (anyControlSeq <|> singleChar))
 
+-- | As in TeX, a blank line where a macro argument is expected yields
+-- a @\\par@ token, which becomes the argument.
+parArg :: PandocMonad m => LP m [Tok]
+parArg = try $ do
+  pos <- getPosition
+  let par = Tok pos (CtrlSeq "par") "\\par "
+  newlineTok
+  blankline
+  -- further blank lines yield another \par, which follows the argument:
+  further <- many blankline
+  unless (null further) $ do
+    TokStream macrosExpanded ts <- getInput
+    setInput $ TokStream macrosExpanded (par : ts)
+  return [par]
+
 bracketed :: PandocMonad m => Monoid a => LP m a -> LP m a
 bracketed parser = try $ do
+  sp
   symbol '['
   mconcat <$> manyTill parser (symbol ']')
 
+-- | A bracketed optional argument (without the brackets).  As with
+-- 'braced', it may be preceded by spaces and a single newline.
 bracketedToks :: PandocMonad m => LP m [Tok]
 bracketedToks = do
-  symbol '['
-  concat <$> manyTill ((snd <$> withRaw (try braced)) <|> count 1 anyTok)
+  try (sp *> symbol '[')
+  concat <$> manyTill ((snd <$> withRaw (try bracedNoSp)) <|> count 1 anyTok)
                       (symbol ']')
 
 -- | Tokens between opening and closing delimiter tokens (which are
@@ -1475,7 +1646,7 @@ delimitedToks open close = matchesTok open *> go (1 :: Int)
  where
   matchesTok (Tok _ toktype txt) =
     satisfyTok (\(Tok _ toktype' txt') -> toktype == toktype' && txt == txt')
-  go n = (do ts <- snd <$> withRaw (try braced)
+  go n = (do ts <- snd <$> withRaw (try bracedNoSp)
              (ts ++) <$> go n)
      <|> (do t <- matchesTok close
              if n == 1
@@ -1637,7 +1808,10 @@ dimenarg :: PandocMonad m => LP m Text
 dimenarg = try $ do
   optional sp
   ch  <- option False $ True <$ symbol '='
-  minus <- option "" $ "-" <$ symbol '-'
+  -- as in TeX, any number of signs, each may be followed by spaces:
+  signs <- many $ try $ optional sp *> (symbol '-' <|> symbol '+')
+  unless (null signs) $ optional sp
+  let minus = if odd (length [() | Tok _ _ "-" <- signs]) then "-" else ""
   s1 <- option ""
         (do Tok _ _ s1 <- satisfyTok isWordTok
             guard (case T.uncons s1 of
@@ -1651,12 +1825,63 @@ dimenarg = try $ do
   let s = s1 <> s2
   let (num, rest) = T.span (\c -> isDigit c || c == '.') s
   guard $ T.length num > 0
-  guard $ rest `elem`
-    ["", "pt","pc","in","bp","cm","mm","dd","cc","sp","ex","em",
+  -- the keyword "true" may come before the unit, as in 1truecm,
+  -- .7true cm or 2 true pt:
+  case T.stripPrefix "true" rest of
+    Just u -> trueUnit u
+    Nothing
+      | T.null rest -> optional $ try $ do
+          optional sp
+          Tok _ _ t <- satisfyTok isWordTok
+          maybe mzero trueUnit (T.stripPrefix "true" t)
+      | otherwise -> guard $ isUnit rest
+  return $ T.pack ['=' | ch] <> minus <> s
+ where
+  -- the unit after "true", in the same word or the next one:
+  trueUnit "" = do
+    optional sp
+    Tok _ _ u <- satisfyTok isWordTok
+    guard $ isUnit u
+  trueUnit u = guard $ isUnit u
+  isUnit u = u `elem`
+    ["pt","pc","in","bp","cm","mm","dd","cc","sp","ex","em",
      "mu", -- "mu" in math mode only
      "px" -- "px" with pdftex and luatex only
     ]
-  return $ T.pack ['=' | ch] <> minus <> s
+
+-- | The amount of a skip: a dimension, or a length register such as
+-- @\\baselineskip@, optionally with a sign and a factor.
+skiparg :: PandocMonad m => LP m ()
+skiparg = void (try dimenRegister) <|> void dimenarg
+  where
+    dimenRegister = do
+      optional sp
+      optional (symbol '=')
+      optional sp
+      optional (symbol '-')
+      skipMany (satisfyTok isFactorTok)
+      anyControlSeq
+    -- the digits and decimal point of a factor such as 0.5 or .5
+    isFactorTok (Tok _ Word t) = T.all isDigit t
+    isFactorTok (Tok _ Symbol ".") = True
+    isFactorTok _ = False
+
+-- | The rule specifications after @\\hrule@ or @\\vrule@, such as
+-- @height 1ex width0.6pt@.
+ruleSpecs :: PandocMonad m => LP m ()
+ruleSpecs = skipMany $ try $ do
+  optional sp
+  Tok pos _ w <- satisfyTok isWordTok
+  let (keyword, rest) = T.span isLetter w
+  guard $ keyword `elem` ["width", "height", "depth"]
+  -- the dimension may begin in the same word, as in height0.6pt:
+  unless (T.null rest) $ do
+    TokStream macrosExpanded inp <- getInput
+    setInput $ TokStream macrosExpanded
+             $ Tok (incSourceColumn pos (T.length keyword)) Word rest : inp
+  void dimenarg
+  -- as in TeX, a space after the dimension is skipped:
+  sp
 
 ignore :: (Monoid a, PandocMonad m) => Text -> ParsecT s u m a
 ignore raw = do
@@ -1687,8 +1912,11 @@ keyval = try $ do
   val <- option mempty $ do
            symbol '='
            sp
-           (untokenize <$> braced) <|>
-             (mconcat <$> many1 (
+           -- as with the keyval package, the braces are stripped only
+           -- if they enclose the whole value (unlike, e.g., in
+           -- caption={Text}\label{lst:a}):
+           try (untokenize <$> braced <* lookAhead valueEnd) <|>
+             (mconcat <$> many (
                  (untokenize . snd <$> withRaw braced)
                  <|>
                  (untokenize <$> many1
@@ -1700,12 +1928,14 @@ keyval = try $ do
                                 Tok _ Symbol "}" -> False
                                 _                -> True)))))
   sp
-  optional (symbol ',')
-  sp
+  skipMany (symbol ',' *> sp) -- empty entries, as in [a,,b]
   return (key, T.strip val)
+ where
+  valueEnd = sp *> (symbol ',' <|> symbol ']')
 
 keyvals :: PandocMonad m => LP m [(Text, Text)]
-keyvals = try $ symbol '[' >> manyTill keyval (symbol ']') <* sp
+keyvals = try $ sp >> symbol '[' >> skipMany (try (sp *> symbol ',')) >>
+  manyTill keyval (symbol ']') <* sp
 
 verbEnv :: PandocMonad m => Text -> LP m Text
 verbEnv name = withVerbatimMode $ do
@@ -1743,12 +1973,19 @@ getRawCommand name txt = do
   (_, rawargs) <- withRaw $
       case name of
            "write" -> do
-             void $ many $ satisfyTok isDigitTok -- digits
+             -- the stream: a number, or a register such as \@auxout
+             optional sp
+             void anyControlSeq <|> void (many $ satisfyTok isDigitTok)
              void braced
-           "titleformat" -> do
-             void braced
-             skipopts
-             void $ count 4 braced
+           -- titlesec: \titleformat*{cmd}{format} or
+           -- \titleformat{cmd}[shape]{format}{label}{sep}{before}[after]
+           "titleformat"
+             | "*" `T.isSuffixOf` txt -> void $ count 2 braced
+             | otherwise -> do
+                 void braced
+                 skipopts
+                 void $ count 4 braced
+                 skipopts
            "def" ->
              void $ manyTill anyTok braced
            "vadjust" ->
@@ -1756,9 +1993,11 @@ getRawCommand name txt = do
                 void (satisfyTok isPreTok) -- see #7531
            _ | isFontSizeCommand name -> return ()
              | name `elem` ["hfil", "hfill", "vfil", "vfill",
-                            "hfilneg", "vfilneg"] -> return ()
+                            "hfilneg", "vfilneg",
+                            "noindent", "newpage", "clearpage"] -> return ()
+             | name == "pagebreak" -> skipopts
              | name `elem` ["hskip", "vskip", "mskip"] -> do
-                 dimenarg
+                 skiparg
                  skipMany $ try $ do
                    sp
                    satisfyTok $
@@ -1770,7 +2009,10 @@ getRawCommand name txt = do
              | otherwise -> do
                skipopts
                option "" (try dimenarg)
-               void $ many braced
+               -- we don't know how many arguments the command takes,
+               -- so don't swallow a group on the next line, or one
+               -- that is never closed:
+               void $ many (try bracedNoSp)
   return $ txt <> untokenize rawargs
 
 isPreTok :: Tok -> Bool
@@ -1805,7 +2047,6 @@ overlayTok =
 
 rawopt :: PandocMonad m => LP m Text
 rawopt = try $ do
-  sp
   inner <- untokenize <$> bracketedToks
   sp
   return $ "[" <> inner <> "]"
@@ -1851,16 +2092,20 @@ getNextNumber getCurrentNum = do
 label :: PandocMonad m => LP m ()
 label = do
   controlSeq "label"
+  skipopts -- cleveref's \label[type]{key}
   t <- braced
   updateState $ \st -> st{ sLastLabel = Just $ untokenize t }
 
-setCaption :: PandocMonad m => LP m Inlines -> LP m ()
-setCaption inline = try $ do
+setCaption :: PandocMonad m => LP m Blocks -> LP m Inlines -> LP m ()
+setCaption block inline = try $ do
   mbshort <- Just . toList <$> bracketed inline <|> pure Nothing
-  ils <- tokWith inline
+  -- the argument of \caption may contain paragraph breaks (LaTeX
+  -- allows them when there is a short caption), so it is read as
+  -- blocks when it cannot be read as inlines:
+  long <- (\ils -> [Plain $ toList ils]) <$> tokWith inline
+          <|> toList <$> (spaces *> grouped block)
   optional $ try $ spaces *> label
-  updateState $ \st -> st{ sCaption = Just $
-                              Caption mbshort [Plain $ toList ils] }
+  updateState $ \st -> st{ sCaption = Just $ Caption mbshort long }
 
 resetCaption :: PandocMonad m => LP m ()
 resetCaption = updateState $ \st -> st{ sCaption   = Nothing

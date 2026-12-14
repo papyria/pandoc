@@ -16,6 +16,7 @@ We target version 1.5 of the RTF spec.
 module Text.Pandoc.Readers.RTF (readRTF) where
 
 import qualified Data.IntMap as IntMap
+import qualified Data.IntSet as IntSet
 import qualified Data.Sequence as Seq
 import Control.Monad
 import Control.Monad.Except (throwError)
@@ -448,12 +449,16 @@ inGroup p = do
 getStyleFormatting :: PandocMonad m => Int -> RTFParser m [Tok]
 getStyleFormatting stynum = do
   stylesheet <- sStylesheet <$> getState
-  case IntMap.lookup stynum stylesheet of
-    Nothing -> return []
-    Just sty ->
-      case styleBasedOn sty of
-        Just i -> (<> styleFormatting sty)  <$> getStyleFormatting i
-        Nothing -> return $ styleFormatting sty
+  let go visited n =
+        case IntMap.lookup n stylesheet of
+          Nothing -> []
+          Just sty ->
+            case styleBasedOn sty of
+              -- ignore a cyclic \sbasedon chain (#12121):
+              Just i | not (IntSet.member i visited)
+                -> go (IntSet.insert i visited) i <> styleFormatting sty
+              _ -> styleFormatting sty
+  return $ go (IntSet.singleton stynum) stynum
 
 isMetadataField :: Text -> Bool
 isMetadataField "title" = True
@@ -1106,13 +1111,14 @@ handlePn toks = do
   let listType = case mbNumberStyle of
                    Nothing -> Bullet
                    Just numStyle -> Ordered (start, numStyle, Period)
-  -- Don't clobber a type already registered via a real \listtable.
-  -- \pn is a paragraph property that stays in effect (auto-numbering or
-  -- bulleting every paragraph) until reset by \pard, so flag it so that
-  -- each following paragraph becomes its own list item.
+  -- Legacy writers can pair a generic \listtable entry with a more
+  -- specific \pn destination.  Prefer the type in \pn, which stays in
+  -- effect (auto-numbering or bulleting every paragraph) until reset by
+  -- \pard, and flag it so that each following paragraph becomes its own
+  -- list item.
   updateState $ \s ->
     s{ sListOverrideTable =
-         IntMap.insertWith (\new old -> IntMap.union old new) ls
+         IntMap.insertWith IntMap.union ls
            (IntMap.singleton lvl listType)
            (sListOverrideTable s)
      , sPnActive = True }

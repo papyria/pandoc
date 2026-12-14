@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -fexpose-all-unfoldings #-}
 {-# LANGUAGE BangPatterns               #-}
 {-# LANGUAGE FlexibleContexts           #-}
 {-# LANGUAGE OverloadedStrings          #-}
@@ -13,6 +14,7 @@ Parser combinators for pandoc format readers.
 module Text.Pandoc.Parsing.General
   ( (<+?>)
   , anyLine
+  , peekChar
   , anyLineNewline
   , blankline
   , blanklines
@@ -69,8 +71,9 @@ import Control.Monad
   , when
   , MonadPlus(mzero)
   )
-import Control.Monad.Except ( MonadError(throwError) )
+import Control.Monad.Except ( MonadError(throwError, catchError) )
 import Control.Monad.Identity ( Identity(..) )
+import Control.Monad.Trans (lift)
 import Data.Char
   ( chr
   , isAlphaNum
@@ -90,7 +93,8 @@ import qualified Data.Text.Lazy.Builder as TB
 import qualified Data.Text.Lazy as TL
 import Text.Pandoc.Asciify (toAsciiText)
 import Text.Pandoc.Builder (Attr, Inline(Str), Inlines, trimInlines)
-import Text.Pandoc.Class.PandocMonad (PandocMonad, readFileFromDirs, report)
+import Text.Pandoc.Class.PandocMonad (PandocMonad, readFileStrict, report,
+                                      toTextM, withPaths)
 import Text.Pandoc.Logging
   ( LogMessage(CouldNotLoadIncludeFile, DuplicateIdentifier) )
 import Text.Pandoc.Options
@@ -145,6 +149,7 @@ import qualified Data.Text as T
 import qualified Text.Pandoc.Builder as B
 import qualified Text.Pandoc.UTF8 as UTF8 (putStrLn)
 import qualified Data.Bifunctor as Bifunctor
+import System.FilePath (normalise)
 
 -- | Remove whitespace from start and end; just like @'trimInlines'@,
 -- but lifted into the 'Future' type.
@@ -163,6 +168,13 @@ textStr :: (Stream s m Char, UpdateSourcePos s Char)
         => Text -> ParsecT s u m Text
 textStr t = string (T.unpack t) $> t
 
+-- | Efficiently inspect next character in the input stream.
+peekChar :: Monad m => ParsecT Sources u m (Maybe Char)
+peekChar = do
+  Sources inp <- getInput
+  return $! go inp
+ where go ((_, t) : rest) = maybe (go rest) (Just . fst) (T.uncons t)
+       go [] = Nothing
 
 -- | Parse any line of text, returning the contents without the
 -- final newline.
@@ -339,6 +351,11 @@ isSpaceChar _    = False
 skipSpaces :: (Stream s m Char, UpdateSourcePos s Char)
            => ParsecT s st m ()
 skipSpaces = skipMany spaceChar
+{-# NOINLINE [1] skipSpaces #-}
+
+{-# RULES
+"skipSpaces/Sources" skipSpaces = void (takeWhileP (\c -> c == ' ' || c == '\t'))
+  #-}
 
 -- | Skips zero or more spaces or tabs, then reads a newline.
 blankline :: (Stream s m Char, UpdateSourcePos s Char)
@@ -383,9 +400,14 @@ gobbleAtMostSpaces :: (HasReaderOptions st, Monad m)
 gobbleAtMostSpaces 0 = return 0
 gobbleAtMostSpaces n
   | n < 0     = Prelude.fail "gobbleAtMostSpaces called with negative number"
-  | otherwise = option 0 $ do
-      char ' ' <|> eatOneSpaceOfTab
-      (+ 1) <$> gobbleAtMostSpaces (n - 1)
+  | otherwise = do
+      Sources inp <- getInput
+      case inp of
+        ((_, t) : _) | Just (c, _) <- T.uncons t, c /= ' ', c /= '\t'
+          -> return 0
+        _ -> option 0 $ do
+          char ' ' <|> eatOneSpaceOfTab
+          (+ 1) <$> gobbleAtMostSpaces (n - 1)
 
 -- | Parses material enclosed between start and end parsers.
 enclosed :: (Show end, Stream s m Char, UpdateSourcePos s Char)
@@ -727,18 +749,24 @@ insertIncludedFile :: (PandocMonad m, HasIncludeFiles st)
 insertIncludedFile parser toStream dirs f mbstartline mbendline = do
   oldPos <- getPosition
   oldInput <- getInput
+  mbfound <- lift $ catchError
+               (Just <$> withPaths dirs
+                           (\fp -> readFileStrict fp >>= toTextM fp) f)
+               (\_ -> return Nothing)
+  -- Use the path where the file was found, so that relative includes
+  -- inside it are resolved relative to its directory (#12087).
+  let path = maybe f (normalise . fst) mbfound
   containers <- getIncludeFiles <$> getState
-  when (T.pack f `elem` containers) $
+  when (T.pack path `elem` containers) $
     throwError $ PandocParseError $ T.pack $ "Include file loop at " ++ show oldPos
-  updateState $ addIncludeFile $ T.pack f
-  mbcontents <- readFileFromDirs dirs f
-  contents <- case mbcontents of
-                   Just s -> return $ exciseLines mbstartline mbendline s
+  updateState $ addIncludeFile $ T.pack path
+  contents <- case mbfound of
+                   Just (_, s) -> return $ exciseLines mbstartline mbendline s
                    Nothing -> do
                      report $ CouldNotLoadIncludeFile (T.pack f) oldPos
                      return ""
   setInput $ toStream contents
-  setPosition $ newPos f (fromMaybe 1 mbstartline) 1
+  setPosition $ newPos path (fromMaybe 1 mbstartline) 1
   result <- parser
   setInput oldInput
   setPosition oldPos

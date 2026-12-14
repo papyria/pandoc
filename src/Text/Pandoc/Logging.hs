@@ -67,6 +67,7 @@ data LogMessage =
   | MacroAlreadyDefined Text SourcePos
   | InlineNotRendered Inline
   | BlockNotRendered Block
+  | NotRendered Text
   | DocxParserWarning Text
   | PowerpointTemplateWarning Text
   | IgnoredIOError Text
@@ -106,6 +107,7 @@ data LogMessage =
   | UnsupportedCodePage Int
   | YamlWarning SourcePos Text
   | UnsupportedPdfStandard Text
+  | UnclosedComment Text
   deriving (Show, Eq, Data, Ord, Typeable, Generic)
 
 instance ToJSON LogMessage where
@@ -180,6 +182,8 @@ instance ToJSON LogMessage where
            ["contents" .= toJSON il]
       BlockNotRendered bl ->
            ["contents" .= toJSON bl]
+      NotRendered t ->
+           ["contents" .= toJSON t]
       DocxParserWarning s ->
            ["contents" .= s]
       PowerpointTemplateWarning s ->
@@ -294,6 +298,8 @@ instance ToJSON LogMessage where
            ]
       UnsupportedPdfStandard s ->
            ["contents" .= s]
+      UnclosedComment ident ->
+           ["id" .= ident]
 
 showPos :: SourcePos -> Text
 showPos pos = Text.pack $ sn ++ "line " ++
@@ -344,6 +350,8 @@ showLogMessage msg =
          "Not rendering " <> Text.pack (show il)
        BlockNotRendered bl ->
          "Not rendering " <> Text.pack (show bl)
+       NotRendered t ->
+         "Not rendering " <> t
        DocxParserWarning s ->
          "Docx parser warning: " <> s
        PowerpointTemplateWarning s ->
@@ -443,6 +451,8 @@ showLogMessage msg =
        YamlWarning pos m -> "YAML warning (" <> showPos pos <> "): " <> m
        UnsupportedPdfStandard s ->
          "PDF standard '" <> s <> "' is not supported by LaTeX and will be ignored."
+       UnclosedComment ident ->
+         "comment-start with id '" <> ident <> "' has no corresponding comment-end."
 
 messageVerbosity :: LogMessage -> Verbosity
 messageVerbosity msg =
@@ -464,6 +474,7 @@ messageVerbosity msg =
        ParsingUnescaped{}            -> INFO
        InlineNotRendered{}           -> INFO
        BlockNotRendered{}            -> INFO
+       NotRendered{}                 -> INFO
        DocxParserWarning{}           -> WARNING
        PowerpointTemplateWarning{}   -> WARNING
        IgnoredIOError{}              -> WARNING
@@ -503,3 +514,4 @@ messageVerbosity msg =
        UnsupportedCodePage{}         -> WARNING
        YamlWarning{}                 -> WARNING
        UnsupportedPdfStandard{}      -> WARNING
+       UnclosedComment{}             -> WARNING
