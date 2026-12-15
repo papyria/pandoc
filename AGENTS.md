@@ -292,7 +292,7 @@ Current integration branch: **`3.14-papyria`** (based on pandoc 3.14), built wit
 |---|---|---|---|---|
 | `fix-list-marker-in-emphasis` | Draft: papyria/pandoc#3 | Markdown writer: escape list markers after a line break in emphasis. | Baking since 2026-10-30 | A dash after a line break inside bold or italics, such as a quotation's attribution, was read back as a list: by pandoc inside a list item, and by CommonMark readers anywhere (PAP-1166). |
 | `fix-docx-rprchange-font` | Draft: papyria/pandoc#4 | Docx reader: read a run's font from its own w:rPr. | Baking since 2026-11-03 | A run whose font was changed from Symbol with track changes on still read as Symbol, because the reader took the old font recorded in `w:rPrChange`: Latin text came out as Greek (PAP-1315). Ships together with papyria-workflows' `symbolFontOf` change. |
-| `fix-docx-list-in-note` | jgm/pandoc#12227 (not ours) / Draft: papyria/pandoc#5 | Docx reader: read lists in notes as lists. | Baking since 2026-12-14 | A list in a footnote or endnote was read as plain paragraphs, so its markers, numbering and nesting were lost before papyria-workflows saw the document (PAP-2419). |
+| `fix-docx-list-in-note` | jgm/pandoc#12227 (not ours) / jgm/pandoc#12245 | Docx reader: read lists in notes as lists. | Upstream PR open since 2026-12-15, sent before baking | A list in a footnote or endnote was read as plain paragraphs, so its markers, numbering and nesting were lost before papyria-workflows saw the document (PAP-2419). |
 
 ## Accepted upstream
 
