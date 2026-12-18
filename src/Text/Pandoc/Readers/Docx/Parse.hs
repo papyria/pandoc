@@ -1274,6 +1274,9 @@ elemToParPart' ns element
     let tooltip = fromMaybe "" $ findAttrByName ns "w" "tooltip" element
     return [InternalHyperLink anchor tooltip children]
 elemToParPart' ns element
+  | isElem ns "w" "hyperlink" element =
+    mconcat <$> mapD (elemToParPart ns) (elChildren element)
+elemToParPart' ns element
   | isElem ns "w" "commentRangeStart" element
   , Just cmtId <- findAttrByName ns "w" "id" element = do
       (Comments cmtNs commentMap) <- asks envComments
